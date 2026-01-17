@@ -1,0 +1,8 @@
+{
+  "name": "STARK-OS: Jarvis & Friday Interface",
+  "description": "A high-fidelity, real-time AI assistant interface inspired by JARVIS and FRIDAY, featuring low-latency voice and vision capabilities using the Gemini Live API.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
