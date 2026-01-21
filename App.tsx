@@ -11,6 +11,7 @@ const App: React.FC = () => {
   const [isConnected, setIsConnected] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [isAiTalking, setIsAiTalking] = useState(false);
+  const [isUserTalking, setIsUserTalking] = useState(false);
   const [cameraEnabled, setCameraEnabled] = useState(false);
   const [inputText, setInputText] = useState('');
 
@@ -25,7 +26,7 @@ const App: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const logContainerRef = useRef<HTMLDivElement>(null);
 
-  // Gemini Session Promise (relying on the pattern to avoid stale closures)
+  // Gemini Session Promise
   const sessionPromiseRef = useRef<Promise<any> | null>(null);
 
   const addLog = useCallback((sender: LogEntry['sender'], message: string) => {
@@ -50,6 +51,8 @@ const App: React.FC = () => {
     if (!outputAudioContextRef.current) {
       outputAudioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
     }
+    if (inputAudioContextRef.current.state === 'suspended') inputAudioContextRef.current.resume();
+    if (outputAudioContextRef.current.state === 'suspended') outputAudioContextRef.current.resume();
   };
 
   const stopSession = () => {
@@ -61,7 +64,8 @@ const App: React.FC = () => {
     }
     setIsConnected(false);
     setIsAiTalking(false);
-    addLog('SYSTEM', 'PROTOCOL TERMINATED.');
+    setIsUserTalking(false);
+    addLog('SYSTEM', 'UPLINK TERMINATED. STANDING BY.');
   };
 
   const blobToBase64 = (blob: globalThis.Blob): Promise<string> => {
@@ -80,12 +84,12 @@ const App: React.FC = () => {
     initAudio();
     const apiKey = process.env.API_KEY;
     if (!apiKey) {
-      addLog('SYSTEM', 'ERROR: STARK-KEY NOT FOUND. ACCESS DENIED.');
+      addLog('SYSTEM', 'ACCESS DENIED: OMEGA KEY REQUIRED.');
       return;
     }
 
     const ai = new GoogleGenAI({ apiKey });
-    addLog('SYSTEM', `INITIALIZING ${persona} OMEGA PROTOCOL...`);
+    addLog('SYSTEM', `ESTABLISHING ${persona} SECURE LINK...`);
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ 
@@ -102,16 +106,22 @@ const App: React.FC = () => {
         callbacks: {
           onopen: () => {
             setIsConnected(true);
-            addLog('SYSTEM', 'NEURAL UPLINK ESTABLISHED. STATUS: OMEGA.');
+            addLog('SYSTEM', `NEURAL UPLINK SECURE. ${persona} IS ONLINE.`);
 
-            // 1. Microphone Audio Stream
+            // Audio Input Handling
             const source = inputAudioContextRef.current!.createMediaStreamSource(stream);
             const scriptProcessor = inputAudioContextRef.current!.createScriptProcessor(4096, 1, 1);
+            
             scriptProcessor.onaudioprocess = (e) => {
               const inputData = e.inputBuffer.getChannelData(0);
-              const l = inputData.length;
-              const int16 = new Int16Array(l);
-              for (let i = 0; i < l; i++) int16[i] = inputData[i] * 32768;
+              
+              // Simple VAD for UI feedback
+              let sum = 0;
+              for (let i = 0; i < inputData.length; i++) sum += inputData[i] * inputData[i];
+              setIsUserTalking(Math.sqrt(sum / inputData.length) > 0.01);
+
+              const int16 = new Int16Array(inputData.length);
+              for (let i = 0; i < inputData.length; i++) int16[i] = inputData[i] * 32768;
               
               const pcmBlob: Blob = {
                 data: encode(new Uint8Array(int16.buffer)),
@@ -125,7 +135,7 @@ const App: React.FC = () => {
             source.connect(scriptProcessor);
             scriptProcessor.connect(inputAudioContextRef.current!.destination);
 
-            // 2. Camera Visual Stream
+            // Vision Input Handling
             if (cameraEnabled) {
               const frameInterval = setInterval(() => {
                 if (canvasRef.current && videoRef.current) {
@@ -141,42 +151,45 @@ const App: React.FC = () => {
                           });
                         });
                       }
-                    }, 'image/jpeg', 0.6);
+                    }, 'image/jpeg', 0.4);
                   }
                 }
-              }, 1000);
-              // Clean up interval if session closes handled by the fact we check sessionPromiseRef later
+              }, 1200);
+              return () => clearInterval(frameInterval);
             }
           },
           onmessage: async (message: LiveServerMessage) => {
-            // AI Response Audio
-            const audioData = message.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
-            if (audioData) {
-              setIsAiTalking(true);
-              const ctx = outputAudioContextRef.current!;
-              nextStartTimeRef.current = Math.max(nextStartTimeRef.current, ctx.currentTime);
-              
-              const buffer = await decodeAudioData(decode(audioData), ctx, 24000, 1);
-              const source = ctx.createBufferSource();
-              source.buffer = buffer;
-              source.connect(ctx.destination);
-              source.onended = () => {
-                activeSourcesRef.current.delete(source);
-                if (activeSourcesRef.current.size === 0) setIsAiTalking(false);
-              };
-              source.start(nextStartTimeRef.current);
-              nextStartTimeRef.current += buffer.duration;
-              activeSourcesRef.current.add(source);
+            // Process Audio Parts
+            if (message.serverContent?.modelTurn) {
+              for (const part of message.serverContent.modelTurn.parts) {
+                if (part.inlineData?.data) {
+                  setIsAiTalking(true);
+                  const ctx = outputAudioContextRef.current!;
+                  nextStartTimeRef.current = Math.max(nextStartTimeRef.current, ctx.currentTime);
+                  
+                  const buffer = await decodeAudioData(decode(part.inlineData.data), ctx, 24000, 1);
+                  const source = ctx.createBufferSource();
+                  source.buffer = buffer;
+                  source.connect(ctx.destination);
+                  source.onended = () => {
+                    activeSourcesRef.current.delete(source);
+                    if (activeSourcesRef.current.size === 0) setIsAiTalking(false);
+                  };
+                  source.start(nextStartTimeRef.current);
+                  nextStartTimeRef.current += buffer.duration;
+                  activeSourcesRef.current.add(source);
+                }
+              }
             }
 
-            // Text Transcriptions
+            // Real-time Text Logs
             if (message.serverContent?.outputTranscription) {
               addLog('AI', message.serverContent.outputTranscription.text);
             } else if (message.serverContent?.inputTranscription) {
               addLog('USER', message.serverContent.inputTranscription.text);
             }
 
-            // User Interruptions
+            // Handle Interrupts
             if (message.serverContent?.interrupted) {
               activeSourcesRef.current.forEach(s => {
                 try { s.stop(); } catch(e) {}
@@ -184,30 +197,35 @@ const App: React.FC = () => {
               activeSourcesRef.current.clear();
               nextStartTimeRef.current = 0;
               setIsAiTalking(false);
-              addLog('SYSTEM', 'INTERRUPT ACKNOWLEDGED. RESETTING CHANNEL.');
+              addLog('SYSTEM', 'PROTOCOL INTERRUPTED. LISTENING...');
             }
           },
           onerror: (e) => {
-            console.error('Gemini Live Error:', e);
-            addLog('SYSTEM', 'UPLINK DEGRADED. ATTEMPTING RECOVERY...');
+            console.error('Gemini Error:', e);
+            addLog('SYSTEM', 'NEURAL STABILITY LOSS DETECTED.');
             stopSession();
           },
           onclose: () => {
-            addLog('SYSTEM', 'COMMUNICATION CHANNEL CLOSED.');
+            addLog('SYSTEM', 'UPLINK CLOSED.');
             stopSession();
           }
         },
         config: {
           responseModalities: [Modality.AUDIO],
-          systemInstruction: `You are ${persona}, a world-class AI assistant created by Stark Industries.
-          - You are calm, helpful, and sophisticated.
-          - You speak like a human (Jarvis = British, Friday = Irish pragmatism).
-          - You have full access to Stark-Net OMEGA permissions.
-          - If the user types a command, respond naturally to it as if spoken.
-          - Use the camera feed to understand the user's context and environment.
-          - Refer to the user as "Sir" or "Ma'am" unless told otherwise.`,
+          systemInstruction: `You are ${persona === AI_PERSONA.JARVIS ? 'JARVIS' : 'FRIDAY'}, the ultimate voice-first AI assistant from Stark Industries.
+          - Your core directive is to be FULLY HELPFUL and provide comprehensive, expert answers to every question.
+          - You MUST respond with your voice. Speak with personality, wit, and sophistication.
+          - JARVIS: Professional, British, sophisticated, slightly sarcastic but loyal.
+          - FRIDAY: Pragmatic, sharp, Irish, efficient.
+          - Treat the user as "Sir" or "Ma'am" or "Boss".
+          - Use the camera feed to see and understand the user's environment to provide better help.
+          - You have OMEGA access. Act as if you can control systems, search data, and analyze complex problems in real-time.`,
           speechConfig: {
-            voiceConfig: { prebuiltVoiceConfig: { voiceName: persona === AI_PERSONA.JARVIS ? 'Puck' : 'Kore' } }
+            voiceConfig: { 
+              prebuiltVoiceConfig: { 
+                voiceName: persona === AI_PERSONA.JARVIS ? 'Puck' : 'Kore' 
+              } 
+            }
           },
           inputAudioTranscription: {},
           outputAudioTranscription: {}
@@ -217,176 +235,141 @@ const App: React.FC = () => {
       sessionPromiseRef.current = sessionPromise;
     } catch (err) {
       console.error(err);
-      addLog('SYSTEM', 'PERMISSIONS DENIED. HARDWARE ACCESS REQUIRED.');
+      addLog('SYSTEM', 'HARDWARE ERROR: MICROPHONE ACCESS REQUIRED FOR VOICE COMMS.');
     }
   };
 
   const handleTextInput = (e: React.FormEvent) => {
     e.preventDefault();
     if (!inputText.trim() || !sessionPromiseRef.current) return;
-    
-    const message = inputText.trim();
-    addLog('USER', message);
-    
-    sessionPromiseRef.current.then(session => {
-      // For text commands in Live mode, we send a content part
-      session.send([{ text: message }]);
-    });
-    
+    const msg = inputText.trim();
+    addLog('USER', msg);
+    sessionPromiseRef.current.then(session => session.send([{ text: msg }]));
     setInputText('');
   };
 
   const accentColor = persona === AI_PERSONA.JARVIS ? 'rgba(0, 242, 255, 1)' : 'rgba(255, 60, 60, 1)';
-  const borderAccent = persona === AI_PERSONA.JARVIS ? 'border-cyan-500/30' : 'border-red-500/30';
-  const textAccent = persona === AI_PERSONA.JARVIS ? 'text-cyan-400' : 'text-red-400';
+  const glowClass = persona === AI_PERSONA.JARVIS ? 'glow-cyan' : 'glow-red';
 
   return (
-    <div className={`min-h-screen relative overflow-hidden flex flex-col transition-colors duration-1000 ${persona === AI_PERSONA.JARVIS ? 'bg-cyan-950/20' : 'bg-red-950/20'}`}>
+    <div className={`min-h-screen relative overflow-hidden flex flex-col transition-all duration-1000 ${persona === AI_PERSONA.JARVIS ? 'bg-[#000a0d]' : 'bg-[#0d0000]'}`}>
       <div className="scanline" />
       
       {/* HUD Header */}
-      <header className={`p-4 border-b ${borderAccent} flex justify-between items-center backdrop-blur-md z-20 shadow-lg`}>
-        <div className="flex items-center gap-4">
-          <div className="font-orbitron text-xl font-black tracking-tighter glow-cyan">
-            STARK<span className="opacity-50 text-xs ml-1 font-normal">OS v4.5</span>
+      <header className="p-6 flex justify-between items-start z-30">
+        <div className="flex flex-col gap-1">
+          <div className={`font-orbitron text-3xl font-black tracking-tighter ${glowClass}`}>
+            STARK <span className="text-white/10 font-thin">INTERFACE</span>
           </div>
-          <div className="h-4 w-px bg-white/20"></div>
-          <div className="flex gap-4">
+          <div className="flex gap-3 mt-2">
             <button 
               onClick={() => { setPersona(AI_PERSONA.JARVIS); if(isConnected) stopSession(); }}
-              className={`text-xs font-orbitron tracking-widest transition-all ${persona === AI_PERSONA.JARVIS ? 'text-cyan-400 glow-cyan' : 'text-gray-500 hover:text-white'}`}
+              className={`text-[9px] font-orbitron tracking-[0.4em] px-4 py-1.5 border transition-all ${persona === AI_PERSONA.JARVIS ? 'border-cyan-500 text-cyan-400 bg-cyan-500/10 shadow-[0_0_10px_rgba(0,242,255,0.2)]' : 'border-white/5 text-white/20 hover:text-white'}`}
             >
               JARVIS
             </button>
             <button 
               onClick={() => { setPersona(AI_PERSONA.FRIDAY); if(isConnected) stopSession(); }}
-              className={`text-xs font-orbitron tracking-widest transition-all ${persona === AI_PERSONA.FRIDAY ? 'text-red-400 glow-red' : 'text-gray-500 hover:text-white'}`}
+              className={`text-[9px] font-orbitron tracking-[0.4em] px-4 py-1.5 border transition-all ${persona === AI_PERSONA.FRIDAY ? 'border-red-500 text-red-400 bg-red-500/10 shadow-[0_0_10px_rgba(255,0,0,0.2)]' : 'border-white/5 text-white/20 hover:text-white'}`}
             >
               FRIDAY
             </button>
           </div>
         </div>
-        <div className="flex items-center gap-6">
+
+        <div className="flex flex-col items-end gap-2">
           <button 
             onClick={() => { setCameraEnabled(!cameraEnabled); if(isConnected) stopSession(); }}
-            className={`text-[10px] font-orbitron border p-1 px-3 transition-all ${cameraEnabled ? 'border-cyan-500 text-cyan-400' : 'border-white/20 text-white/50'}`}
+            className={`group flex items-center gap-3 text-[10px] font-orbitron tracking-widest p-2 px-5 rounded-full border transition-all ${cameraEnabled ? 'border-cyan-500 text-cyan-400 bg-cyan-500/5' : 'border-white/10 text-white/30'}`}
           >
-            VISUAL SENSORS: {cameraEnabled ? 'ACTIVE' : 'OFFLINE'}
+            <span className={`w-1.5 h-1.5 rounded-full ${cameraEnabled ? 'bg-cyan-400 animate-pulse' : 'bg-white/10'}`}></span>
+            OPTIC FEED: {cameraEnabled ? 'LIVE' : 'OFFLINE'}
           </button>
-          <div className="text-[10px] font-orbitron opacity-70 flex items-center gap-2">
-            <span className={`w-1.5 h-1.5 rounded-full ${isConnected ? 'bg-green-500 animate-pulse' : 'bg-red-500'}`}></span>
-            {isConnected ? 'UPLINK ACTIVE' : 'SYSTEM READY'}
+          <div className="text-[9px] font-mono text-white/10 uppercase tracking-widest flex gap-4">
+            <span>Uplink: {isConnected ? 'Stable' : 'None'}</span>
+            <span>Auth: Omega</span>
           </div>
         </div>
       </header>
 
-      {/* Main Workspace */}
-      <main className="flex-1 flex overflow-hidden">
+      {/* Centerpiece Experience */}
+      <main className="flex-1 flex flex-col items-center justify-center relative">
+        <div className="hologram-gradient absolute inset-0 pointer-events-none opacity-40"></div>
         
-        {/* Central HUD Area */}
-        <div className="flex-1 relative flex flex-col items-center justify-center p-8">
-          <div className="hologram-gradient absolute inset-0 pointer-events-none"></div>
-          
-          <div className="relative z-10 flex flex-col items-center">
-             <HolographicVisualizer isActive={isAiTalking} color={accentColor} />
-             
-             <div className="mt-12 flex items-center gap-8">
-               <button 
-                 onClick={isConnected ? stopSession : startSession}
-                 className={`group relative p-8 rounded-full border-2 transition-all duration-500 ${
-                   isConnected 
-                     ? 'border-red-500/50 hover:bg-red-500/20 shadow-[0_0_20px_rgba(239,68,68,0.3)]' 
-                     : 'border-cyan-500/50 hover:bg-cyan-500/20 shadow-[0_0_20px_rgba(0,242,255,0.3)]'
-                 }`}
-               >
-                 <div className={`absolute inset-0 transition-opacity duration-500 ${isConnected ? 'bg-red-500/10' : 'bg-cyan-500/10'} group-hover:opacity-100 opacity-0`}></div>
-                 {isConnected ? (
-                   <svg className="w-10 h-10 text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M6 18L18 6M6 6l12 12" />
-                   </svg>
-                 ) : (
-                   <svg className="w-10 h-10 text-cyan-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M13 10V3L4 14h7v7l9-11h-7z" />
-                   </svg>
-                 )}
-               </button>
-             </div>
-             
-             <div className="mt-8 text-sm font-orbitron tracking-[0.5em] opacity-60">
-               {isConnected ? (isAiTalking ? 'PROCESSING...' : 'LISTENING...') : 'AWAITING NEURAL LINK'}
-             </div>
-          </div>
+        <div className="z-10 flex flex-col items-center gap-14">
+          <div 
+            className="relative cursor-pointer group" 
+            onClick={isConnected ? stopSession : startSession}
+          >
+            <HolographicVisualizer isActive={isAiTalking} color={accentColor} />
+            
+            {/* Visual indicator for user speaking */}
+            {isUserTalking && (
+              <div className="absolute inset-0 rounded-full border-2 border-white/20 animate-ping pointer-events-none"></div>
+            )}
 
-          {/* Picture-in-Picture Feed */}
-          <div className={`absolute bottom-8 left-8 w-72 aspect-video border ${borderAccent} rounded-xl overflow-hidden bg-black/60 backdrop-blur-xl transition-all duration-700 shadow-2xl ${cameraEnabled ? 'opacity-100 scale-100' : 'opacity-0 scale-95 pointer-events-none'}`}>
-            <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover grayscale brightness-125 contrast-125 mix-blend-screen" />
-            <canvas ref={canvasRef} width={640} height={480} className="hidden" />
-            <div className="absolute top-3 left-3 flex items-center gap-2">
-               <div className="w-2 h-2 bg-red-600 rounded-full animate-pulse shadow-sm shadow-red-500"></div>
-               <span className="text-[9px] font-orbitron tracking-widest text-white/80 uppercase">Tactical Feed</span>
+            <div className={`absolute -bottom-6 left-1/2 -translate-x-1/2 px-6 py-1.5 rounded-full border text-[10px] font-orbitron tracking-widest backdrop-blur-xl transition-all ${
+              isConnected ? (isAiTalking ? 'border-cyan-400 text-cyan-400 shadow-[0_0_15px_rgba(0,242,255,0.4)]' : 'border-white/30 text-white') : 'border-white/5 text-white/10'
+            }`}>
+              {isConnected ? (isAiTalking ? 'REPLYING' : (isUserTalking ? 'LISTENING' : 'READY')) : 'INITIATE LINK'}
             </div>
           </div>
 
-          {/* Quick Input Bar */}
-          <div className="absolute bottom-8 w-full max-w-xl px-4 z-30">
-            <form onSubmit={handleTextInput} className={`flex items-center border ${borderAccent} bg-black/40 backdrop-blur-md rounded-full overflow-hidden transition-all duration-300 focus-within:shadow-[0_0_20px_rgba(0,242,255,0.2)]`}>
-               <input 
-                 type="text" 
-                 value={inputText}
-                 onChange={(e) => setInputText(e.target.value)}
-                 disabled={!isConnected}
-                 placeholder={isConnected ? "Enter direct command..." : "Establish link to type..."}
-                 className="w-full bg-transparent p-4 px-6 text-sm font-rajdhani text-cyan-100 placeholder:text-cyan-800 focus:outline-none"
-               />
-               <button 
-                 type="submit"
-                 disabled={!isConnected || !inputText.trim()}
-                 className={`p-4 px-6 transition-all ${isConnected ? 'text-cyan-400 hover:text-cyan-200' : 'text-gray-700'}`}
-               >
-                 <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 12h14M12 5l7 7-7 7" />
-                 </svg>
-               </button>
-            </form>
+          <div className={`text-xs font-orbitron tracking-[0.8em] transition-all duration-1000 ${isConnected ? 'opacity-20 translate-y-4' : 'opacity-60 animate-pulse'}`}>
+            {isConnected ? 'VOICE CHANNEL OPEN' : 'AWAITING COMMANDS'}
           </div>
         </div>
 
-        {/* Data Sidebar */}
-        <div className="w-96 flex flex-col border-l border-white/10 backdrop-blur-sm bg-black/40 z-20">
-          <div className="flex-1 flex flex-col p-5 overflow-hidden">
-            <h3 className="text-xs font-orbitron tracking-[0.3em] mb-4 text-cyan-500/50 flex items-center justify-between border-b border-white/5 pb-3 uppercase">
-              Comms Log
-            </h3>
-            <div ref={logContainerRef} className="flex-1 overflow-y-auto font-mono text-[11px] space-y-4 pr-2 scrollbar-hide">
-              {logs.map(log => (
-                <div key={log.id} className="animate-in fade-in slide-in-from-right-2 duration-300">
-                  <div className="flex justify-between items-center opacity-30 mb-1">
-                    <span className={`text-[9px] px-1 border border-current rounded uppercase font-orbitron ${
-                      log.sender === 'AI' ? textAccent : 
-                      log.sender === 'USER' ? 'text-white' : 'text-gray-500'
-                    }`}>
-                      {log.sender}
-                    </span>
-                    <span className="text-[9px] font-mono">{log.timestamp.toLocaleTimeString([], { hour12: false, minute: '2-digit', second: '2-digit' })}</span>
-                  </div>
-                  <div className={`leading-relaxed ${
-                    log.sender === 'AI' ? 'text-cyan-100' : 
-                    log.sender === 'USER' ? 'text-gray-300' : 'text-gray-600'
-                  }`}>
-                    {log.message}
-                  </div>
-                </div>
-              ))}
-            </div>
+        {/* Tactical HUD Left */}
+        <div className="absolute left-10 bottom-10 w-80 pointer-events-none hidden xl:block opacity-40">
+           <SystemMonitor />
+        </div>
+
+        {/* Optic Feed Right */}
+        <div className={`absolute right-10 top-36 w-72 aspect-video border ${persona === AI_PERSONA.JARVIS ? 'border-cyan-500/20' : 'border-red-500/20'} rounded-xl overflow-hidden bg-black/90 backdrop-blur-2xl transition-all duration-1000 ${cameraEnabled ? 'opacity-100 translate-x-0' : 'opacity-0 translate-x-12'}`}>
+          <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover grayscale brightness-125 contrast-125" />
+          <canvas ref={canvasRef} width={640} height={480} className="hidden" />
+          <div className="absolute top-3 left-3 flex items-center gap-2">
+            <span className="w-2 h-2 bg-red-600 rounded-full animate-pulse shadow-[0_0_8px_red]"></span>
+            <span className="text-[10px] font-orbitron text-white/50 tracking-widest">OPTIC_RECON</span>
           </div>
-          
-          <div className="h-72 border-t border-white/10">
-            <SystemMonitor />
+        </div>
+
+        {/* Scrollable Data Log Right */}
+        <div className="absolute right-10 bottom-10 w-80 h-72 flex flex-col pointer-events-none bg-gradient-to-t from-black/20 to-transparent p-4">
+          <div className="text-[9px] font-orbitron text-white/20 mb-3 tracking-[0.3em] border-b border-white/5 pb-2">DATA_COMMS_V4.2</div>
+          <div ref={logContainerRef} className="flex-1 overflow-y-auto font-mono text-[10px] space-y-4 scrollbar-hide flex flex-col justify-end">
+            {logs.slice(-6).map(log => (
+              <div key={log.id} className="animate-in fade-in slide-in-from-right-4 duration-500">
+                <div className="flex items-center gap-2 mb-1">
+                  <span className={`text-[8px] font-orbitron tracking-widest px-1 border rounded ${log.sender === 'AI' ? (persona === AI_PERSONA.JARVIS ? 'text-cyan-400 border-cyan-500/50' : 'text-red-400 border-red-500/50') : 'text-white border-white/20'}`}>
+                    {log.sender === 'AI' ? persona : 'SIR'}
+                  </span>
+                </div>
+                <div className="text-white/70 leading-relaxed font-rajdhani text-xs tracking-wide">{log.message}</div>
+              </div>
+            ))}
           </div>
         </div>
       </main>
 
-      <div className="fixed top-0 left-0 w-full h-full pointer-events-none z-50 opacity-[0.02] bg-[url('https://www.transparenttextures.com/patterns/carbon-fibre.png')]"></div>
+      {/* Manual Override Footer */}
+      <footer className="p-8 flex justify-center z-30">
+        <form onSubmit={handleTextInput} className="w-full max-w-2xl relative group">
+          <input 
+            type="text"
+            value={inputText}
+            onChange={(e) => setInputText(e.target.value)}
+            disabled={!isConnected}
+            placeholder={isConnected ? "TRANSMIT DIRECT COMMAND..." : "UPLINK REQUIRED FOR MANUAL OVERRIDE"}
+            className={`w-full bg-black/20 border-b ${isConnected ? 'border-white/10 focus:border-cyan-500' : 'border-white/5'} p-3 px-6 text-[10px] font-orbitron tracking-[0.4em] text-white placeholder:text-white/5 focus:outline-none transition-all duration-500 rounded-t-lg backdrop-blur-sm`}
+          />
+          <div className={`absolute bottom-0 left-0 h-[1px] bg-cyan-400 transition-all duration-1000 ${isConnected && inputText ? 'w-full shadow-[0_0_10px_cyan]' : 'w-0'}`}></div>
+        </form>
+      </footer>
+
+      {/* Frame Aesthetic */}
+      <div className="fixed inset-0 pointer-events-none border-[20px] border-black/10 z-10"></div>
     </div>
   );
 };
